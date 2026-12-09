@@ -29,6 +29,11 @@
 6. **大风预警半开窗口规则**：
    - 全部时间戳转换为 UTC 后判断 $[t_{\text{slot\_start}}, t_{\text{slot\_end}})$ 与 $[t_{\text{gale\_start}}, t_{\text{gale\_end}})$ 是否重叠：$t_{\text{slot\_start}} < t_{\text{gale\_end}} \land t_{\text{gale\_start}} < t_{\text{slot\_end}}$。
    - 时效衰减权重：$w_{\text{decay}} = \exp(-\ln 2 \cdot \Delta h / h_{1/2})$。
+7. **船队合批一致性与内存预算分批**：
+   - 船队批量推荐与单船试算共用同一条六阶段管线实现；合批、换批、调换输入次序或补 `is_padding` 空位后，各队安全分、LogSumExp 与海域终排次序与逐队单跑完全一致（非填充位最大绝对误差 `< 1e-6`）。
+   - 批量启动时在锁内钉住一份策略快照（`config_hash` + `policy_version`），整批的适航评分与禁航筛查只读该不可变快照；并发发布或回滚只影响下一批。
+   - 各队大风预警仅筛查本队航段，拦截原因（`reason_code`、`warning_ids`、`detail`）逐队写入哈希链台账。
+   - 分批决策模型：$\text{est}(t) = b_{\text{req}} + n_{\text{cand}} \cdot b_{\text{cand}} + n_{\text{warn}} \cdot b_{\text{warn}}$，$\text{est}(\text{batch}) = b_{\text{base}} + \sum_t \text{est}(t)$；合批估计不超过值班机内存预算时保持单批（`SINGLE_BATCH_WITHIN_MEMORY_BUDGET`），否则按输入顺序贪心切块（`SPLIT_FOR_MEMORY_BUDGET`），单队超预算时独占一块（`OVERSIZED_SINGLE_REQUEST`）。每次决策连同估计模型、预算、块划分与出航时限写入 `fleet_batch_plans` 表备查。
 
 ## 3. 退化与异常原因码
 | 原因码 | 触发模块 | 含义 |
@@ -42,5 +47,9 @@
 | `GALE_WINDOW_OVERLAP` | `gust_window_rerank` | 航期与大风预警半开窗存在重叠 |
 | `DIVERSITY_RELAXED` | `sector_div_mixer` | 候选池单一导致滑动窗不连屏约束触发降级放行 |
 | `STALE_VERSION_CONFLICT` | `regatta_policy_vault` | 乐观锁期望版本号与当前生效版本不一致 |
+| `SINGLE_BATCH_WITHIN_MEMORY_BUDGET` | `fleet_batch_planner` | 合批估计内存在值班机预算内，保持单批出航 |
+| `SPLIT_FOR_MEMORY_BUDGET` | `fleet_batch_planner` | 合批估计内存超预算，已按输入顺序切块 |
+| `OVERSIZED_SINGLE_REQUEST` | `fleet_batch_planner` | 单队估计内存即超预算，已隔离为独立块 |
+| `EMPTY_FLEET` | `fleet_batch_planner` | 船队为空，无可调度批次 |
 | `EMPTY_CANDIDATES` | `regatta_eval_suite` | 评测请求候选列表为空 |
 | `ZERO_RELEVANT_DOCS` | `regatta_eval_suite` | 评测查询无任何正相关性航段（`IDCG = 0`） |

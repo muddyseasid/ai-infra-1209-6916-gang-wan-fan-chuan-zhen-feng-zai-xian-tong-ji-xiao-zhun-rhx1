@@ -22,6 +22,8 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/features/normalize", "summary": "Run single-pass Welford sea-state normalization"},
     {"method": "POST", "path": "/api/rank/routes", "summary": "Run full route safety ranking, gust filtering, and mixing"},
     {"method": "POST", "path": "/api/rank/batch", "summary": "Run batch-invariant padded safety scoring"},
+    {"method": "POST", "path": "/api/rank/fleet", "summary": "Rank a fleet with pinned policy version and memory-bounded chunking"},
+    {"method": "GET", "path": "/api/fleet/plans", "summary": "List persisted fleet batch splitting decisions"},
     {"method": "GET", "path": "/api/policy/active", "summary": "Inspect active regatta policy snapshot"},
     {"method": "GET", "path": "/api/policy/versions", "summary": "List historical regatta policy versions"},
     {"method": "POST", "path": "/api/policy/publish", "summary": "Publish new policy version with optimistic lock"},
@@ -104,6 +106,12 @@ def _make_handler(orchestrator: SailRegattaOrchestrator) -> type[BaseHTTPRequest
                 self._send_json(HTTPStatus.OK, {"entries": entries})
                 return
 
+            if path == "/api/fleet/plans":
+                limit = int(query.get("limit", ["20"])[0])
+                plans = [p.to_dict() for p in orchestrator.fleet_planner.list_plans(limit=limit)]
+                self._send_json(HTTPStatus.OK, {"plans": plans})
+                return
+
             if path == "/api/ledger/summary":
                 self._send_json(HTTPStatus.OK, orchestrator.ledger.get_summary_view().to_dict())
                 return
@@ -148,6 +156,19 @@ def _make_handler(orchestrator: SailRegattaOrchestrator) -> type[BaseHTTPRequest
 
                 if path == "/api/rank/batch":
                     res = orchestrator.rank_batch_routes(body.get("batch", []))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/rank/fleet":
+                    res = orchestrator.rank_fleet_batch(
+                        body.get("fleet", []),
+                        top_k=int(body.get("top_k", 5)),
+                        memory_budget_bytes=(
+                            int(body["memory_budget_bytes"]) if body.get("memory_budget_bytes") else None
+                        ),
+                        deadline_utc=body.get("deadline_utc"),
+                        persist_ledger=bool(body.get("persist_ledger", True)),
+                    )
                     self._send_json(HTTPStatus.OK, res)
                     return
 

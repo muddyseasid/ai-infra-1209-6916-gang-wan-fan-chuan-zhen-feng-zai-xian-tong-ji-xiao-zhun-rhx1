@@ -17,6 +17,12 @@ PYTHONPATH=src python3 -m sail_regatta_rank.cli demo
 PYTHONPATH=src python3 -m sail_regatta_rank.cli degraded
 ```
 
+### 船队出航批量推荐（内存预算自适应分批，决策依据落库）
+```bash
+PYTHONPATH=src python3 -m sail_regatta_rank.cli fleet --input sample_data/fleet_departure_mixed.json --memory-budget-bytes 150000
+PYTHONPATH=src python3 -m sail_regatta_rank.cli fleet-plans
+```
+
 ### 启动 HTTP API 服务（默认端口 8000，Compose 映射 `19416:8000`）
 ```bash
 PYTHONPATH=src python3 -m sail_regatta_rank.cli serve --host 0.0.0.0 --port 8000
@@ -31,4 +37,12 @@ PYTHONPATH=src python3 -m sail_regatta_rank.cli serve --host 0.0.0.0 --port 8000
 - `gust_window_rerank`：大风预警严格半开窗口 `[gale_start, gale_end)` 剔除与适航风窗时间衰减加权
 - `regatta_policy_vault`：海域配额与阵风阈值发布/回滚、SQLite WAL `BEGIN IMMEDIATE` 乐观锁与 `config_hash` 广播失效
 - `sail_rank_ledger`：航线终排与预警拦截哈希链台账及原子 `os.replace` JSON 导出
+- `fleet_batch_planner`：船队合批内存估算、值班机内存预算自适应分批与分批依据 SQLite 落库
 - `regatta_eval_suite`：NDCG@K、MRR、海域多样性熵与空集安全评测探针
+
+## 船队批量一致性保证
+
+- `POST /api/rank/fleet` / `cli fleet` 与单船 `POST /api/rank/routes` 共用同一条 6 阶段管线实现：换批、调换输入次序或补 `is_padding` 空位，各队安全分与海域终排次序均与单船试算逐位一致。
+- 批量启动时在锁内钉住一份策略快照，整批的适航评分与禁航筛查使用同一生效版本；并发换版或回滚只影响下一批。
+- 每队预警只筛查本队航段，拦截原因（`reason_code`、`warning_ids`、明细）逐队写入哈希链台账。
+- 合批估计内存超出值班机预算时，系统按预算顺序切块并记录依据（`SPLIT_FOR_MEMORY_BUDGET` 等原因码、估计模型、块划分），可通过 `GET /api/fleet/plans` 或 `cli fleet-plans` 审计。

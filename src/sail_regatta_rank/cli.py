@@ -45,6 +45,20 @@ def build_parser() -> argparse.ArgumentParser:
     rank_cmd.add_argument("--input", required=True, help="Path to JSON input payload")
     rank_cmd.add_argument("--top-k", type=int, default=5, help="Number of final diversified slots")
 
+    fleet_cmd = sub.add_parser("fleet", help="Rank a whole fleet with memory-bounded chunking")
+    fleet_cmd.add_argument("--input", required=True, help="Path to fleet JSON payload")
+    fleet_cmd.add_argument("--top-k", type=int, default=5, help="Number of final diversified slots per team")
+    fleet_cmd.add_argument(
+        "--memory-budget-bytes",
+        type=int,
+        default=None,
+        help="Duty-machine peak memory budget; overrides the orchestrator default",
+    )
+    fleet_cmd.add_argument("--deadline-utc", default=None, help="Departure deadline recorded in the plan basis")
+
+    plans_cmd = sub.add_parser("fleet-plans", help="List persisted fleet batch splitting decisions")
+    plans_cmd.add_argument("--limit", type=int, default=20)
+
     policy_cmd = sub.add_parser("policy", help="Inspect, publish, or roll back regatta policies")
     policy_sub = policy_cmd.add_subparsers(dest="policy_action", required=True)
     policy_sub.add_parser("show", help="Show active regatta policy")
@@ -91,6 +105,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 top_k=args.top_k,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "fleet":
+            payload = _load_json_file(args.input)
+            res = orch.rank_fleet_batch(
+                payload.get("fleet", []),
+                top_k=args.top_k,
+                memory_budget_bytes=args.memory_budget_bytes,
+                deadline_utc=args.deadline_utc or payload.get("deadline_utc"),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "fleet-plans":
+            plans = [p.to_dict() for p in orch.fleet_planner.list_plans(limit=args.limit)]
+            print(json.dumps({"plans": plans}, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "policy":

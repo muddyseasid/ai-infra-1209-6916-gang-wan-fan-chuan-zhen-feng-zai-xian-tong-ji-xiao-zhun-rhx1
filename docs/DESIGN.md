@@ -15,6 +15,7 @@
 | `gust_window_rerank` | 大风预警半开窗 `[gale_start, gale_end)` 剔除与风窗时间衰减加权 | `POST /api/rank/routes` | `src/sail_regatta_rank/gust_window_rerank/service.py` | `tests/test_gust_window_rerank.py` |
 | `regatta_policy_vault` | 配额/阵风策略版本乐观锁发布回滚与 `config_hash` 广播失效 | `CLI policy` / `POST /api/policy/publish` | `src/sail_regatta_rank/regatta_policy_vault/service.py` | `tests/test_regatta_policy_vault.py` |
 | `sail_rank_ledger` | 终排与预警剔除哈希链存证及 `os.replace` 原子 JSON 导出 | `GET /api/ledger/entries` / `POST /api/ledger/export` | `src/sail_regatta_rank/sail_rank_ledger/service.py` | `tests/test_sail_rank_ledger.py` |
+| `fleet_batch_planner` | 船队合批内存估算、超预算自适应分批与分批依据持久化 | `POST /api/rank/fleet` / `GET /api/fleet/plans` / `CLI fleet` | `src/sail_regatta_rank/fleet_batch_planner/service.py` | `tests/test_fleet_batch.py` |
 | `regatta_eval_suite` | NDCG@K、MRR、多样性熵与空集/无正例安全评测 | `CLI eval` / `POST /api/eval/probe` | `src/sail_regatta_rank/regatta_eval_suite/service.py` | `tests/test_regatta_eval_suite.py` |
 
 ## 3. 关键边界条件与防错设计
@@ -29,9 +30,15 @@
 | 多调度员并发更新配额策略 | 携带陈旧版本号的提交无条件覆盖最新规则 | SQLite WAL `BEGIN IMMEDIATE` 事务内核对 `expected_version`，不匹配即抛冲突错误 | `src/sail_regatta_rank/regatta_policy_vault/service.py` | `tests/test_regatta_policy_vault.py::TestRegattaPolicyVault::test_optimistic_lock_rejects_stale_version` |
 | 策略换版或回滚后下游缓存滞留 | 精排评分、阵风窗口与台账视图仍命中旧策略 | 生成新 `config_hash` 并同步广播失效 `leg_safety_ranker`、`gust_window_rerank`、`sail_rank_ledger` | `src/sail_regatta_rank/regatta_policy_vault/service.py` | `tests/test_end_to_end.py::TestEndToEndSailPipeline::test_policy_mutation_invalidates_downstream_caches` |
 | 离线评测遇到空候选集或全零相关性标注 | 计算 `NDCG@K` 时出现 `0/0` 异常或虚高分数 | 显式区分 `EMPTY_CANDIDATES` 与 `ZERO_RELEVANT_DOCS` 状态码，返回 `0.0` 并独立计数 | `src/sail_regatta_rank/regatta_eval_suite/service.py` | `tests/test_regatta_eval_suite.py::TestRegattaEvalSuite::test_empty_and_zero_relevant_safe_handling` |
+| 船队合批推荐与单船试算结果漂移 | 批量路径跳过 Welford 标准化/阵风重排/海域打散，或跨队汇总统计量污染分数 | 批量与单船共用 `_rank_one_core` 同一实现，每队独立 Welford 拟合，padding 槽位在进入遥测统计前剔除 | `src/sail_regatta_rank/rank_orchestrator.py` | `tests/test_fleet_batch.py::TestFleetBatchConsistency::test_merged_batch_matches_solo_runs` |
+| 批处理中途并发换版或回滚 | 共享可变配置被广播失效改写，同批各队评分与禁航筛查落到不同生效版本 | 批启动时在 `_config_lock` 内钉住策略快照并构造不可变 `config_override`，整批计算只读快照；换版仅影响下一批 | `src/sail_regatta_rank/rank_orchestrator.py`、`src/sail_regatta_rank/leg_safety_ranker/service.py`、`src/sail_regatta_rank/gust_window_rerank/service.py` | `tests/test_fleet_batch.py::TestFleetBatchConsistency::test_concurrent_policy_publish_mid_batch_keeps_single_version` |
+| 甲队大风预警误拦乙队航段 | 合批时预警池混用导致越队拦截 | 预警严格按队隔离传入本队 `rerank`，拦截原因逐队写入哈希链台账 | `src/sail_regatta_rank/rank_orchestrator.py` | `tests/test_fleet_batch.py::TestFleetBatchConsistency::test_per_team_warning_isolation_and_ledger_reasons` |
+| 合批赶时限但超值班机内存上限 | 全量合批峰值内存不可控，且分批时机无依据 | 确定性字节估算模型按预算顺序切块（单队超预算则独占一块），决策依据（估计、预算、块划分、原因码）落 SQLite `fleet_batch_plans` 表 | `src/sail_regatta_rank/fleet_batch_planner/service.py` | `tests/test_fleet_batch.py::TestFleetBatchPlanner::test_split_decision_recorded_with_basis` |
 
 ## 4. 核心一致性与工程不变式
 - **数值精度与批不变性**：在 `±500` 极端 Logits 下，平移 LogSumExp 与 60 位 `Decimal` Oracle 绝对误差 `< 1e-6`；`batch=1` 与混合填充 `batch=N` 非掩码位置概率及自由能偏差 `< 1e-6`。
+- **船队合批与单船等价**：合批、换批、调序或补空位后，各队安全分与海域终排次序与逐队单跑逐位一致；同批评分与禁航筛查恒用同一 `config_hash`/`policy_version` 快照。
+- **内存预算可审计分批**：合批估计内存超过值班机预算时系统按预算顺序切块，每个非独占块估计内存 `<=` 预算，决策依据（估计模型、预算、块划分、原因码、出航时限）持久化可查。
 - **配额守恒与半开区间边界**：所有候选足额场景下 `sum(allocated.values()) == top_k` 恒成立；大风预警 `[gale_start, gale_end)` 与航期 `[slot_start, slot_end)` 首尾贴合时不发生误拦截。
 - **策略版本单调与台账防篡改**：策略发布与回滚始终推进单调递增版本号并刷新 `config_hash`；台账每条记录通过 SHA-256 前向哈希链串联，导出先写同目录临时文件并 `fsync`，再以 `os.replace` 原子替换目标路径。
 

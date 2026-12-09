@@ -1,0 +1,71 @@
+{
+  "description": "Pre-departure mixed fleet: five training teams with heterogeneous vessels, one team carrying its own gale warnings, slots around 2026-12-06 morning UTC.",
+  "deadline_utc": "2026-12-06T13:00:00Z",
+  "fleet": [
+    {
+      "request": {
+        "request_id": "FLEET-DEMO-01",
+        "skipper_id": "SKP-3101",
+        "cert_level": "沿岸船长",
+        "vessel_class": "博纳多34",
+        "slot_start": "2026-12-06T10:00:00Z",
+        "slot_end": "2026-12-06T12:00:00Z"
+      },
+      "top_k": 5
+    },
+    {
+      "request": {
+        "request_id": "FLEET-DEMO-02",
+        "skipper_id": "SKP-3102",
+        "cert_level": "RYA_DAY_SKIPPER",
+        "vessel_class": "j70",
+        "slot_start": "2026-12-06T10:00:00Z",
+        "slot_end": "2026-12-06T12:00:00Z",
+        "preferred_sectors": ["INNER_BAY"]
+      },
+      "top_k": 4
+    },
+    {
+      "request": {
+        "request_id": "FLEET-DEMO-03",
+        "skipper_id": "SKP-3103",
+        "cert_level": "离岸大师",
+        "vessel_class": "CATAMARAN_40",
+        "slot_start": "2026-12-06T09:00:00Z",
+        "slot_end": "2026-12-06T11:00:00Z"
+      },
+      "gale_warnings": [
+        {
+          "warning_id": "GALE-DEMO-OS",
+          "sector": "OPEN_SOUND",
+          "gale_start": "2026-12-06T09:30:00Z",
+          "gale_end": "2026-12-06T11:30:00Z",
+          "peak_gust_knots": 35.0
+        }
+      ],
+      "top_k": 5
+    },
+    {
+      "request": {
+        "request_id": "FLEET-DEMO-04",
+        "skipper_id": "SKP-3104",
+        "cert_level": "ASA_104",
+        "vessel_class": "珐伊28r",
+        "slot_start": "2026-12-06T10:00:00Z",
+        "slot_end": "2026-12-06T12:00:00Z"
+      },
+      "top_k": 3
+    },
+    {
+      "request": {
+        "request_id": "FLEET-DEMO-05",
+        "skipper_id": "SKP-3105",
+        "cert_level": "未知",
+        "vessel_class": "-",
+        "slot_start": "2026-12-06T10:00:00+08:00",
+        "slot_end": "2026-12-06T12:00:00+08:00"
+      },
+      "top_k": 5
+    }
+  ]
+}

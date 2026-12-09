@@ -6,8 +6,14 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Any, Sequence
+import threading
+from typing import Any, Callable, Sequence
 
+from .fleet_batch_planner import (
+    FleetBatchPlan,
+    FleetBatchPlannerService,
+    FleetRequestEstimate,
+)
 from .gust_window_rerank import (
     GaleWarningWindow,
     GustRerankCandidate,
@@ -35,6 +41,9 @@ from .sqlite_store import SqliteWalStore
 from .swell_welford_norm import SeaLegTelemetry, SwellWelfordNormService
 
 
+DEFAULT_FLEET_MEMORY_BUDGET_BYTES = 64 * 1024 * 1024
+
+
 def _default_project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
@@ -46,10 +55,17 @@ class SailRegattaOrchestrator:
         self,
         db_path: str | Path = ":memory:",
         config_dir: str | Path | None = None,
+        fleet_memory_budget_bytes: int = DEFAULT_FLEET_MEMORY_BUDGET_BYTES,
     ) -> None:
         self._project_root = _default_project_root()
         self._config_dir = Path(config_dir) if config_dir else self._project_root / "configs"
         self._db_path = str(db_path)
+        if fleet_memory_budget_bytes <= 0:
+            raise ValueError("fleet_memory_budget_bytes must be positive")
+        self._fleet_memory_budget_bytes = int(fleet_memory_budget_bytes)
+        # Guards policy snapshot reads against concurrent publish/rollback so that one
+        # batch always scores and screens gale windows under a single effective version.
+        self._config_lock = threading.RLock()
 
         self.store = SqliteWalStore(self._db_path)
         self.skipper_prep = SkipperContextPrepService()
@@ -60,6 +76,7 @@ class SailRegattaOrchestrator:
         self.policy_vault = RegattaPolicyVaultService(self._db_path)
         self.ledger = SailRankLedgerService(self._db_path)
         self.eval_suite = RegattaEvalSuiteService()
+        self.fleet_planner = FleetBatchPlannerService(self._db_path)
 
         # Subscribe downstream caches to policy version/config_hash rotation broadcasts.
         self.policy_vault.register_subscriber("leg_safety_ranker", self.safety_ranker)
@@ -104,9 +121,42 @@ class SailRegattaOrchestrator:
         if self.ledger.active_config_hash != snap.config_hash:
             self.ledger.invalidate_cache(snap.config_hash, snap.version)
 
+    @staticmethod
+    def _configs_from_snapshot(
+        snap: RegattaPolicySnapshot,
+    ) -> tuple[RankerCalibrationConfig, RegattaTimeDecayConfig]:
+        """Build immutable per-run configs pinned to one policy snapshot."""
+        ranker_cfg = RankerCalibrationConfig(
+            config_hash=snap.config_hash,
+            policy_version=snap.version,
+            temperature=snap.temperature,
+            ood_energy_threshold=snap.ood_energy_threshold,
+            max_safe_gust_knots=snap.max_safe_gust_knots,
+            max_safe_swell_m=snap.max_safe_swell_m,
+        )
+        gust_cfg = RegattaTimeDecayConfig(
+            config_hash=snap.config_hash,
+            policy_version=snap.version,
+            half_life_hours=snap.half_life_hours,
+            prime_breeze_boost=snap.prime_breeze_boost,
+            max_safe_gust_knots=snap.max_safe_gust_knots,
+        )
+        return ranker_cfg, gust_cfg
+
+    def _snapshot_configs(
+        self,
+    ) -> tuple[RegattaPolicySnapshot, RankerCalibrationConfig, RegattaTimeDecayConfig]:
+        """Atomically read the active policy and derive pinned configs for one run/batch."""
+        with self._config_lock:
+            active_policy = self.policy_vault.get_active_policy()
+            self._sync_downstream_configs(active_policy)
+            ranker_cfg, gust_cfg = self._configs_from_snapshot(active_policy)
+        return active_policy, ranker_cfg, gust_cfg
+
     def close(self) -> None:
         self.policy_vault.close()
         self.ledger.close()
+        self.fleet_planner.close()
         self.store.close()
 
     def rank_regatta_routes(
@@ -118,25 +168,50 @@ class SailRegattaOrchestrator:
         persist_ledger: bool = True,
     ) -> dict[str, Any]:
         """Run full 6-stage ranking + gust filtering + sector mixing + ledger persistence."""
-        active_policy = self.policy_vault.get_active_policy()
-        self._sync_downstream_configs(active_policy)
+        active_policy, ranker_cfg, gust_cfg = self._snapshot_configs()
+        return self._rank_one_core(
+            raw_request=raw_request,
+            candidate_legs=candidate_legs,
+            gale_warnings=gale_warnings,
+            top_k=top_k,
+            persist_ledger=persist_ledger,
+            active_policy=active_policy,
+            ranker_cfg=ranker_cfg,
+            gust_cfg=gust_cfg,
+        )
 
+    def _rank_one_core(
+        self,
+        raw_request: dict[str, Any],
+        candidate_legs: Sequence[dict[str, Any]] | None,
+        gale_warnings: Sequence[dict[str, Any]],
+        top_k: int,
+        persist_ledger: bool,
+        active_policy: RegattaPolicySnapshot,
+        ranker_cfg: RankerCalibrationConfig,
+        gust_cfg: RegattaTimeDecayConfig,
+    ) -> dict[str, Any]:
+        """Score one team under pinned configs; shared by solo and fleet batch paths."""
         req_obj = SkipperRouteRequest.from_dict(raw_request)
         prep = self.skipper_prep.prepare(req_obj)
 
         raw_legs = list(candidate_legs) if candidate_legs is not None else list(self._default_legs)
-        telemetry_items = [SeaLegTelemetry.from_dict(item) for item in raw_legs]
+        # Padding slots carry no telemetry: keep them out of Welford statistics entirely
+        # so padded batches normalize identically to unpadded solo runs.
+        telemetry_items = [
+            SeaLegTelemetry.from_dict(item) for item in raw_legs if not item.get("is_padding")
+        ]
         norm_report = self.welford_norm.normalize_batch(telemetry_items)
         norm_by_id = {item.leg_id: item for item in norm_report.normalized_legs}
 
         ranker_inputs: list[LegCandidateInput] = []
         raw_by_id: dict[str, dict[str, Any]] = {}
         for item in raw_legs:
-            lid = str(item["leg_id"])
-            raw_by_id[lid] = item
             if item.get("is_padding"):
                 ranker_inputs.append(LegCandidateInput.padding_slot(len(ranker_inputs)))
                 continue
+            lid = str(item["leg_id"])
+            raw_by_id[lid] = item
             nf = norm_by_id[lid]
             ranker_inputs.append(
                 LegCandidateInput(
@@ -156,7 +231,9 @@ class SailRegattaOrchestrator:
                 )
             )
 
-        safety_res = self.safety_ranker.score_request(prep.request_id, ranker_inputs)
+        safety_res = self.safety_ranker.score_request(
+            prep.request_id, ranker_inputs, config_override=ranker_cfg
+        )
 
         if safety_res.ood.ood_rejected:
             ledger_entry = None
@@ -210,6 +287,7 @@ class SailRegattaOrchestrator:
             slot_start=prep.slot_start_utc,
             slot_end=prep.slot_end_utc,
             skipper_max_gust_knots=prep.max_gust_knots,
+            config_override=gust_cfg,
         )
 
         # Boost preferred sectors slightly before sliding-window diversification.
@@ -268,8 +346,7 @@ class SailRegattaOrchestrator:
         self, batch_payloads: Sequence[dict[str, Any]]
     ) -> dict[str, Any]:
         """Run batch-invariant safety ranking over heterogeneous padded candidate sets."""
-        active_policy = self.policy_vault.get_active_policy()
-        self._sync_downstream_configs(active_policy)
+        active_policy, ranker_cfg, _ = self._snapshot_configs()
 
         batch_inputs: list[tuple[str, list[LegCandidateInput]]] = []
         for idx, entry in enumerate(batch_payloads):
@@ -305,7 +382,90 @@ class SailRegattaOrchestrator:
                     )
             batch_inputs.append((req_id, cands))
 
-        return self.safety_ranker.score_batch(batch_inputs).to_dict()
+        return self.safety_ranker.score_batch(batch_inputs, config_override=ranker_cfg).to_dict()
+
+    def rank_fleet_batch(
+        self,
+        fleet_payloads: Sequence[dict[str, Any]],
+        top_k: int = 5,
+        memory_budget_bytes: int | None = None,
+        deadline_utc: str | None = None,
+        persist_ledger: bool = True,
+        progress_hook: Callable[[str, int, int], None] | None = None,
+    ) -> dict[str, Any]:
+        """Rank a whole fleet with one pinned policy version and memory-bounded chunking.
+
+        Every team runs the exact same 6-stage pipeline as ``rank_regatta_routes`` under
+        the policy snapshot captured at batch start, so merged-batch scores and sector
+        ordering match solo trial runs regardless of chunking, input order, padding, or
+        concurrent policy publish/rollback. Each team's gale warnings only screen that
+        team's own legs, and every interception reason is written to the ledger.
+        """
+        budget = int(memory_budget_bytes or self._fleet_memory_budget_bytes)
+        active_policy, ranker_cfg, gust_cfg = self._snapshot_configs()
+
+        # Assign stable unique ids (input order) so duplicate or missing request ids in
+        # the payload cannot collapse distinct teams in the plan or the result map.
+        input_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for idx, entry in enumerate(fleet_payloads):
+            raw_req = entry.get("request") or entry
+            base_id = str(raw_req.get("request_id") or f"FLEET-{idx + 1}")
+            req_id = base_id
+            suffix = 2
+            while req_id in seen_ids:
+                req_id = f"{base_id}#{suffix}"
+                suffix += 1
+            seen_ids.add(req_id)
+            input_ids.append(req_id)
+
+        estimates = [
+            FleetRequestEstimate(
+                request_id=input_ids[idx],
+                candidate_count=len(entry.get("candidates") or ()),
+                warning_count=len(entry.get("gale_warnings") or ()),
+            )
+            for idx, entry in enumerate(fleet_payloads)
+        ]
+        plan: FleetBatchPlan = self.fleet_planner.plan(
+            estimates,
+            memory_budget_bytes=budget,
+            config_hash=active_policy.config_hash,
+            policy_version=active_policy.version,
+            deadline_utc=deadline_utc,
+        )
+
+        entry_by_id = {input_ids[idx]: entry for idx, entry in enumerate(fleet_payloads)}
+
+        results_by_id: dict[str, dict[str, Any]] = {}
+        total_chunks = max(1, plan.chunk_count)
+        for chunk in plan.chunks:
+            # Process one memory-bounded chunk at a time; per-chunk intermediates are
+            # released before the next chunk starts, bounding peak memory by the plan.
+            for req_id in chunk.request_ids:
+                entry = entry_by_id[req_id]
+                raw_request = dict(entry.get("request") or entry)
+                raw_request.setdefault("request_id", req_id)
+                outcome = self._rank_one_core(
+                    raw_request=raw_request,
+                    candidate_legs=entry.get("candidates"),
+                    gale_warnings=entry.get("gale_warnings") or (),
+                    top_k=int(entry.get("top_k", top_k)),
+                    persist_ledger=persist_ledger,
+                    active_policy=active_policy,
+                    ranker_cfg=ranker_cfg,
+                    gust_cfg=gust_cfg,
+                )
+                results_by_id[req_id] = outcome
+                if progress_hook is not None:
+                    progress_hook(req_id, chunk.chunk_index, total_chunks)
+
+        return {
+            "config_hash": active_policy.config_hash,
+            "policy_version": active_policy.version,
+            "batch_plan": plan.to_dict(),
+            "results": [results_by_id[req_id] for req_id in input_ids],
+        }
 
     def publish_policy(self, payload: dict[str, Any]) -> PolicyMutationReceipt:
         req = PolicyPublishRequest(
@@ -321,8 +481,9 @@ class SailRegattaOrchestrator:
             author=str(payload.get("author", "ops_admin")),
             note=str(payload.get("note", "policy update")),
         )
-        receipt = self.policy_vault.publish_policy(req)
-        self._sync_downstream_configs(receipt.snapshot)
+        with self._config_lock:
+            receipt = self.policy_vault.publish_policy(req)
+            self._sync_downstream_configs(receipt.snapshot)
         return receipt
 
     def rollback_policy(self, payload: dict[str, Any]) -> PolicyMutationReceipt:
@@ -332,8 +493,9 @@ class SailRegattaOrchestrator:
             author=str(payload.get("author", "ops_admin")),
             note=str(payload.get("note", "rollback")),
         )
-        receipt = self.policy_vault.rollback_to(req)
-        self._sync_downstream_configs(receipt.snapshot)
+        with self._config_lock:
+            receipt = self.policy_vault.rollback_to(req)
+            self._sync_downstream_configs(receipt.snapshot)
         return receipt
 
     def evaluate_offline(self, raw_cases: Sequence[dict[str, Any]], k: int = 5) -> dict[str, Any]:
